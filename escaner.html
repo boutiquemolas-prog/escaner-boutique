@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Escanear · Bodega Boutique</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+#v{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+.mira{position:fixed;left:8%;right:8%;top:30%;height:30%;border:3px solid rgba(255,255,255,.92);border-radius:18px;box-shadow:0 0 0 100vmax rgba(0,0,0,.35)}
+.linea{position:absolute;left:4%;right:4%;top:50%;height:2px;background:#e0b25a;box-shadow:0 0 8px #e0b25a;animation:barre 1.6s ease-in-out infinite alternate}
+@keyframes barre{from{top:12%}to{top:88%}}
+.top{position:fixed;top:0;left:0;right:0;padding:20px 22px;background:linear-gradient(rgba(0,0,0,.75),rgba(0,0,0,0));font-size:21px;font-weight:700}
+.est{position:fixed;left:0;right:0;bottom:118px;margin:0;text-align:center;font-size:19px;padding:0 24px;text-shadow:0 1px 4px #000}
+.bar{position:fixed;left:0;right:0;bottom:0;padding:22px;display:flex;gap:14px;justify-content:center;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.8))}
+button{font:600 18px system-ui,sans-serif;padding:16px 26px;border-radius:14px;border:0;background:#fff;color:#111;min-height:58px;cursor:pointer}
+button.sec{background:rgba(255,255,255,.2);color:#fff}
+.err{z-index:5;position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:22px;padding:32px;text-align:center;background:#141414;font-size:19px;line-height:1.45}
+.btns{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
+.ver{position:fixed;top:22px;right:22px;font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div class="mira"><span class="linea"></span></div>
+<div class="top">Escanear código</div>
+<span class="ver">escáner v2026.12.30-5</span>
+<p class="est" id="est">Abriendo la cámara…</p>
+<div class="bar"><button class="sec" id="cambiar" style="display:none">Cambiar cámara</button><button id="cancelar">Cancelar</button></div>
+<div class="err" id="err"><p id="errtxt" style="margin:0;max-width:560px"></p><div class="btns"><button id="reintentar">Reintentar</button><button class="sec" id="volver">Volver a la tablet</button></div><small id="errcod" style="color:#8f8f8f;font-size:13px"></small></div>
+<script>
+// Escáner de códigos de barras de la tablet ATC (Bodega Boutique).
+// Va alojado fuera de Google porque las apps de Apps Script no pueden usar la cámara en vivo.
+// No guarda ni manda datos: solo lee el código y se lo devuelve a la tablet.
+(function () {
+  var P = new URLSearchParams(location.search);
+  var SUC = (P.get('suc') || '').slice(0, 40);
+  var VUELTA = P.get('vuelta') || '';
+  if (!/^https:\/\/script\.google\.com\/[\w\/.-]+$/.test(VUELTA)) VUELTA = '';   // solo vuelve a la app de Google
+  var MODO = P.get('modo') === 'top' ? 'top' : 'tab';
+  var OP = MODO === 'tab' ? window.opener : null;
+  var v = document.getElementById('v'), est = document.getElementById('est'), btnCam = document.getElementById('cambiar');
+  var stream = null, cams = [], actual = '', leer = null, timer = 0, terminado = false, ok = false;
+  var FORM = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf'];
+  var BASE = {width: {ideal: 1280}, height: {ideal: 720}};
+  window.addEventListener('message', function (e) { if (e.data && e.data.escanerOk && OP && e.source === OP) ok = true; });
+  function avisar(m) { try { if (OP && !OP.closed) { m.escaner = 1; OP.postMessage(m, '*'); return true; } } catch (e) { /* sin ventana de origen */ } return false; }
+  function parar() { clearTimeout(timer); if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } stream = null; }
+  function cerrar() { terminado = true; parar(); try { window.close(); } catch (e) { /* sigue abierta */ } }
+  function irApp(extra) {
+    parar();
+    if (!VUELTA) return false;
+    location.replace(VUELTA + '?suc=' + encodeURIComponent(SUC) + (extra || ''));
+    return true;
+  }
+  function error(txt) { parar(); document.getElementById('errtxt').textContent = txt; document.getElementById('err').style.display = 'flex'; }
+  function guardar(id) { try { localStorage.setItem('escCam', id); } catch (e) { /* sin memoria */ } }
+  function guardada() { try { return localStorage.getItem('escCam') || ''; } catch (e) { return ''; } }
+  async function lector() {
+    if ('BarcodeDetector' in window) {
+      try {
+        var ok = await BarcodeDetector.getSupportedFormats(), f = FORM.filter(function (x) { return ok.indexOf(x) >= 0; });
+        if (f.length) { var d = new BarcodeDetector({formats: f}); return function (s) { return d.detect(s).then(function (r) { return (r[0] && r[0].rawValue) || ''; }).catch(function () { return ''; }); }; }
+      } catch (e) { /* sigue con ZXing */ }
+    }
+    await new Promise(function (ok, mal) { var s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.20.0/umd/index.min.js'; s.onload = ok; s.onerror = mal; document.head.appendChild(s); });
+    var Z = window.ZXing, hints = new Map();
+    hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.UPC_E, Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.ITF]);
+    hints.set(Z.DecodeHintType.TRY_HARDER, true);
+    var r = new Z.MultiFormatReader(); r.setHints(hints);
+    var cv = document.createElement('canvas');
+    return async function (src) {
+      var w = src.videoWidth, h = src.videoHeight; if (!w || !h) return '';
+      var k = Math.min(1, 1600 / w); cv.width = Math.round(w * k); cv.height = Math.round(h * k);
+      cv.getContext('2d').drawImage(src, 0, 0, cv.width, cv.height);
+      try { return r.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(cv)))).getText(); } catch (e) { return ''; }
+    };
+  }
+  // abre la cámara: la elegida antes, o la trasera (primero «sí o sí», después por nombre, después la última de la lista)
+  async function abrir(id) {
+    parar();
+    var md = navigator.mediaDevices, conf = {};
+    if (id) {
+      stream = await md.getUserMedia({video: Object.assign({deviceId: {exact: id}}, BASE), audio: false});
+    } else {
+      try { stream = await md.getUserMedia({video: Object.assign({facingMode: {exact: 'environment'}}, BASE), audio: false}); }
+      catch (e) {
+        if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
+        stream = await md.getUserMedia({video: Object.assign({facingMode: {ideal: 'environment'}}, BASE), audio: false});
+      }
+    }
+    try { cams = (await md.enumerateDevices()).filter(function (d) { return d.kind === 'videoinput'; }); } catch (e) { cams = []; }
+    var tr = stream.getVideoTracks()[0];
+    conf = tr && tr.getSettings ? tr.getSettings() : {};
+    if (!id && conf.facingMode !== 'environment' && cams.length > 1) {
+      var atras = cams.filter(function (d) { return /back|rear|trasera|environment|posterior/i.test(d.label); })[0] || cams[cams.length - 1];
+      if (atras && atras.deviceId && atras.deviceId !== conf.deviceId) return abrir(atras.deviceId);
+    }
+    actual = conf.deviceId || id || '';
+    btnCam.style.display = cams.length > 1 ? '' : 'none';
+    v.srcObject = stream;
+    try { await v.play(); } catch (e) { /* autoplay */ }
+  }
+  // código leído: se lo pasa a la tablet; si la tablet no contesta, vuelve a la app con el código
+  function entregar(c) {
+    if (avisar({codigo: c})) {
+      var t0 = Date.now();
+      (function esperar() {
+        if (ok) { cerrar(); return; }
+        if (Date.now() - t0 > 900) { if (!irApp('&cod=' + c + '&escmodo=top')) cerrar(); return; }
+        setTimeout(esperar, 60);
+      })();
+      return;
+    }
+    if (irApp('&cod=' + c + (MODO === 'tab' ? '&escmodo=top' : ''))) return;
+    error('Código leído: ' + c + '. Volvé a la tablet y escribilo en el buscador.');
+  }
+  async function vuelta() {
+    if (terminado || !stream) return;
+    if (leer && v.readyState >= 2) {
+      var c = String((await leer(v)) || '').replace(/\D/g, '');
+      if (c.length >= 4) {
+        terminado = true;
+        if (navigator.vibrate) navigator.vibrate(60);
+        est.textContent = 'Código leído: ' + c;
+        entregar(c);
+        return;
+      }
+    }
+    timer = setTimeout(vuelta, 160);
+  }
+  var PERMISO = 'Chrome no dio permiso para usar la cámara. Tocá el ícono que está a la izquierda de la dirección → Permisos → Cámara → Permitir, y después «Reintentar».';
+  var MOTIVOS = {
+    NotAllowedError: PERMISO,
+    SecurityError: PERMISO,
+    NotFoundError: 'Este equipo no tiene cámara (o el navegador no la encuentra).',
+    OverconstrainedError: 'No se encontró una cámara que sirva para escanear.',
+    NotReadableError: 'La cámara la está usando otra app (la cámara de fotos, WhatsApp, Meet…). Cerrala y tocá «Reintentar».',
+    AbortError: 'La cámara se cortó al abrirla. Tocá «Reintentar».',
+    NotSupportedError: 'Este navegador no deja usar la cámara. Abrí la tablet en Chrome.'
+  };
+  function fallo(e) {
+    var nombre = (e && e.name) || 'Error';
+    avisar({fallo: 'externo', err: nombre});
+    error(MOTIVOS[nombre] || 'No se pudo abrir la cámara. Tocá «Reintentar».');
+    document.getElementById('errcod').textContent = 'Código del error: ' + nombre + (e && e.message ? ' · ' + e.message : '');
+  }
+  btnCam.onclick = async function () {
+    if (cams.length < 2) return;
+    var i = cams.findIndex(function (d) { return d.deviceId === actual; }), sig = cams[(i + 1) % cams.length];
+    est.textContent = 'Cambiando de cámara…';
+    try { await abrir(sig.deviceId); guardar(actual); est.textContent = 'Apuntá al código de barras'; timer = setTimeout(vuelta, 300); }
+    catch (e) { fallo(e); }
+  };
+  function volver() {
+    if (avisar({cancelado: 1})) { cerrar(); return; }
+    if (!irApp('')) cerrar();
+  }
+  document.getElementById('cancelar').onclick = volver;
+  document.getElementById('volver').onclick = volver;
+  document.getElementById('reintentar').onclick = function () { location.reload(); };
+  window.addEventListener('pagehide', parar);
+  (async function () {
+    // abierta como pestaña «encerrada» por el marco de Google: la cámara no va a andar acá, la tablet la abre en la misma pestaña
+    if (window.origin === 'null' && OP) { avisar({fallo: 'sandbox'}); cerrar(); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fallo({name: 'NotSupportedError', message: window.isSecureContext === false ? 'la página no es segura (https)' : ''}); return; }
+    try { leer = await lector(); } catch (e) { error('No se pudo cargar el lector de códigos. Revisá la conexión y tocá «Reintentar».'); return; }
+    var g = guardada();
+    var negado = function (e) { return e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'); };
+    try { await abrir(g || null); }
+    catch (e) {
+      if (negado(e)) { fallo(e); return; }
+      if (g) { try { localStorage.removeItem('escCam'); } catch (er) { /* sin memoria */ } }
+      try {   // último intento: cualquier cámara
+        stream = await navigator.mediaDevices.getUserMedia({video: true, audio: false});
+        try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(function (d) { return d.kind === 'videoinput'; }); } catch (er) { cams = []; }
+        var tr = stream.getVideoTracks()[0]; actual = (tr && tr.getSettings && tr.getSettings().deviceId) || '';
+        btnCam.style.display = cams.length > 1 ? '' : 'none';
+        v.srcObject = stream; try { await v.play(); } catch (er) { /* autoplay */ }
+      } catch (e2) { fallo(e2.name === 'OverconstrainedError' ? e : e2); return; }
+    }
+    est.textContent = 'Apuntá al código de barras';
+    vuelta();
+  })();
+})();
+</script>
+</body>
+</html>
